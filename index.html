@@ -485,13 +485,13 @@
 
         effectivenessType.addEventListener('change', () => {
             if (currentData) {
-                const selectedPc = selectedBlock ? selectedBlock.start_pc : null;
+                const selectedBlockId = selectedBlock ? selectedBlock.block_id : null;
                 updateVisualization();
 
                 // Restore selection if it exists
-                if (selectedPc) {
+                if (selectedBlockId) {
                     const data = processData();
-                    const block = data.find(d => d.start_pc === selectedPc);
+                    const block = data.find(d => d.block_id === selectedBlockId);
                     if (block) {
                         selectBlock(block);
                     }
@@ -517,6 +517,7 @@
             if (!input) {
                 // Empty input means unselect
                 selectBlock(null);
+                hideSearchResults();
                 return;
             }
 
@@ -533,22 +534,93 @@
                 return;
             }
 
-            // Find the block that contains this PC
+            // Find all blocks that contain this PC
             // Each instruction is 4 bytes, so PC advances by 4
             const data = processData();
-            const block = data.find(d => {
+            const matches = data.filter(d => {
                 if (d.is_other) return false; // Skip "Other" grouped blocks
-                const startPc = d.start_pc;
-                const endPc = startPc + (d.instructions * 4);
-                return pcValue >= startPc && pcValue < endPc;
+                // Check all sub-blocks within this APC
+                return d.blocks.some(subBlock => {
+                    const startPc = subBlock.start_pc;
+                    const endPc = startPc + (subBlock.statements.length * 4);
+                    return pcValue >= startPc && pcValue < endPc;
+                });
             });
 
-            if (block) {
-                selectBlock(block);
-            } else {
+            if (matches.length === 0) {
                 alert(`No block found containing PC: 0x${pcValue.toString(16)} (${pcValue})`);
+                hideSearchResults();
+            } else if (matches.length === 1) {
+                selectBlock(matches[0]);
+                hideSearchResults();
+            } else {
+                // Multiple matches - show selection dropdown
+                showSearchResults(matches, pcValue);
             }
         }
+
+        function showSearchResults(matches, pcValue) {
+            let resultsDiv = document.getElementById('searchResults');
+            if (!resultsDiv) {
+                resultsDiv = document.createElement('div');
+                resultsDiv.id = 'searchResults';
+                resultsDiv.style.cssText = 'position: absolute; background: white; border: 1px solid #dee2e6; border-radius: 5px; box-shadow: 0 2px 10px rgba(0,0,0,0.2); max-height: 300px; overflow-y: auto; z-index: 1000; width: 100%;';
+                pcSearch.parentElement.style.position = 'relative';
+                pcSearch.parentElement.appendChild(resultsDiv);
+            }
+
+            resultsDiv.innerHTML = `
+                <div style="padding: 8px; background: #f8f9fa; border-bottom: 1px solid #dee2e6; font-weight: bold;">
+                    ${matches.length} blocks contain PC 0x${pcValue.toString(16)}
+                </div>
+                ${matches.map(block => {
+                    const pcs = block.blocks.map(b => '0x' + b.start_pc.toString(16)).join(' → ');
+                    return `
+                        <div class="search-result-item" data-block-id="${block.block_id}"
+                             style="padding: 8px 12px; cursor: pointer; border-bottom: 1px solid #eee; font-family: monospace; font-size: 12px;">
+                            <div><strong>${pcs}</strong></div>
+                            <div style="color: #666; font-size: 11px;">
+                                ${block.blocks.length} sub-blocks, ${block.instructions} instructions, effectiveness: ${block.effectiveness.toFixed(2)}
+                            </div>
+                        </div>
+                    `;
+                }).join('')}
+            `;
+            resultsDiv.style.display = 'block';
+
+            // Add click handlers
+            resultsDiv.querySelectorAll('.search-result-item').forEach(item => {
+                item.addEventListener('click', function() {
+                    const blockId = this.getAttribute('data-block-id');
+                    const data = processData();
+                    const block = data.find(d => d.block_id === blockId);
+                    if (block) {
+                        selectBlock(block);
+                    }
+                    hideSearchResults();
+                });
+                item.addEventListener('mouseenter', function() {
+                    this.style.backgroundColor = '#e9ecef';
+                });
+                item.addEventListener('mouseleave', function() {
+                    this.style.backgroundColor = '';
+                });
+            });
+        }
+
+        function hideSearchResults() {
+            const resultsDiv = document.getElementById('searchResults');
+            if (resultsDiv) {
+                resultsDiv.style.display = 'none';
+            }
+        }
+
+        // Hide search results when clicking outside
+        document.addEventListener('click', function(e) {
+            if (!e.target.closest('#pcSearch') && !e.target.closest('#searchResults') && !e.target.closest('#pcSearchBtn')) {
+                hideSearchResults();
+            }
+        });
         
         pageTitle.addEventListener('click', () => {
             currentData = null;
@@ -637,18 +709,35 @@
             }
         }
 
+        function getBlockId(blocks) {
+            // Create a unique ID from the sequence of start_pcs
+            return blocks.map(b => b.start_pc).join('-');
+        }
+
         function processData() {
             const effType = effectivenessType.value;
-            const processed = currentData.map(item => ({
-                start_pc: item.original_block.start_pc,
-                effectiveness: calculateEffectiveness(item, effType),
-                instructions: item.original_block.statements.length,
-                software_version_cells: item.width_before * item.execution_frequency,
-                width_before: item.width_before,
-                execution_frequency: item.execution_frequency,
-                statements: item.original_block.statements,  // Keep the code statements
-                stats_after: item.stats.after  // Keep APC stats
-            }));
+            const processed = currentData.map(item => {
+                const blocks = item.original_block.blocks;
+                // Concatenate all statements from contained blocks
+                const allStatements = blocks.flatMap(b => b.statements);
+                // Use sequence of start_pcs as the block identifier
+                const blockId = getBlockId(blocks);
+                // First start_pc for display purposes
+                const firstPc = blocks[0].start_pc;
+
+                return {
+                    block_id: blockId,
+                    start_pc: firstPc,  // Keep for backwards compatibility
+                    blocks: blocks,  // Keep the sub-blocks for code display
+                    effectiveness: calculateEffectiveness(item, effType),
+                    instructions: allStatements.length,
+                    software_version_cells: item.width_before * item.execution_frequency,
+                    width_before: item.width_before,
+                    execution_frequency: item.execution_frequency,
+                    statements: allStatements,  // Concatenated code statements
+                    stats_after: item.stats.after  // Keep APC stats
+                };
+            });
 
             // Sort by software_version_cells descending
             processed.sort((a, b) => b.software_version_cells - a.software_version_cells);
@@ -676,8 +765,8 @@
             const urlParams = new URLSearchParams(window.location.search);
             const blockParam = urlParams.get('block');
             if (blockParam) {
-                const blockPc = parseInt(blockParam, 16);
-                const block = data.find(d => d.start_pc === blockPc);
+                // block_id is a sequence of PCs joined by '-'
+                const block = data.find(d => d.block_id === blockParam);
                 if (block) {
                     selectBlock(block);
                 }
@@ -688,9 +777,9 @@
             const effType = effectivenessType.value;
             const labelStats = {};
 
-            // Sort blocks by PC to process them in order
+            // Sort blocks by first PC to process them in order
             const sortedBlocks = [...currentData].sort((a, b) =>
-                a.original_block.start_pc - b.original_block.start_pc
+                a.original_block.blocks[0].start_pc - b.original_block.blocks[0].start_pc
             );
 
             // Track current active label(s)
@@ -698,7 +787,8 @@
 
             // Iterate through all blocks in PC order
             sortedBlocks.forEach(item => {
-                const pcKey = item.original_block.start_pc.toString();
+                const firstPc = item.original_block.blocks[0].start_pc;
+                const pcKey = firstPc.toString();
 
                 // Check if this block starts a new label
                 if (currentLabels[pcKey] && currentLabels[pcKey].length > 0) {
@@ -709,7 +799,7 @@
                         if (!labelStats[label]) {
                             labelStats[label] = {
                                 label: label,
-                                pc: item.original_block.start_pc,
+                                pc: firstPc,
                                 blocks: [],
                                 totalTraceCells: 0,
                                 totalCostBefore: 0,
@@ -751,12 +841,17 @@
             // Calculate effectiveness for each label (weighted by cost)
             const labelArray = Object.values(labelStats).map(stat => {
                 // Process and sort blocks
-                const processedBlocks = stat.blocks.map(block => ({
-                    pc: block.original_block.start_pc,
-                    traceCells: block.width_before * block.execution_frequency,
-                    effectiveness: calculateEffectiveness(block, effType),
-                    instructions: block.original_block.statements.length
-                }));
+                const processedBlocks = stat.blocks.map(block => {
+                    const blockId = getBlockId(block.original_block.blocks);
+                    const allStatements = block.original_block.blocks.flatMap(b => b.statements);
+                    return {
+                        block_id: blockId,
+                        pc: block.original_block.blocks[0].start_pc,
+                        traceCells: block.width_before * block.execution_frequency,
+                        effectiveness: calculateEffectiveness(block, effType),
+                        instructions: allStatements.length
+                    };
+                });
 
                 // Sort blocks by the same criteria as the current label sort
                 sortBlocksInLabel(processedBlocks);
@@ -895,7 +990,7 @@
                 // Add blocks as separate rows
                 row.blocks.forEach(block => {
                     tableHtml += `
-                        <tr class="blocks-detail-row" id="${labelId}-detail-${block.pc}" style="display: none;" data-block-pc="${block.pc}" data-label-id="${labelId}">
+                        <tr class="blocks-detail-row" id="${labelId}-detail-${block.block_id}" style="display: none;" data-block-id="${block.block_id}" data-label-id="${labelId}">
                             <td></td>
                             <td>0x${block.pc.toString(16)}</td>
                             <td>...</td>
@@ -962,12 +1057,13 @@
                     }
                 });
 
-                // Click on rest of row to select first block
+                // Click on rest of row to select first block of this label
                 tr.addEventListener('click', function(e) {
                     if (e.target.closest('td:first-child')) return; // Ignore if clicking expand cell
                     const pc = parseInt(this.getAttribute('data-pc'));
                     const data = processData();
-                    const block = data.find(d => d.start_pc === pc);
+                    // Find block where any sub-block starts at this PC
+                    const block = data.find(d => d.blocks && d.blocks.some(b => b.start_pc === pc));
                     if (block) {
                         selectBlock(block);
                     }
@@ -977,9 +1073,9 @@
             // Add click handlers for individual block rows
             document.querySelectorAll('.blocks-detail-row').forEach(tr => {
                 tr.addEventListener('click', function() {
-                    const pc = parseInt(this.getAttribute('data-block-pc'));
+                    const blockId = this.getAttribute('data-block-id');
                     const data = processData();
-                    const block = data.find(d => d.start_pc === pc);
+                    const block = data.find(d => d.block_id === blockId);
                     if (block) {
                         selectBlock(block);
                     }
@@ -1006,10 +1102,10 @@
             });
         }
 
-        function highlightElements(startPc, isHover = true) {
+        function highlightElements(blockId, isHover = true) {
             // Highlight corresponding bar
             d3.selectAll('.bar')
-                .classed('bar-highlight', d => d.start_pc === startPc);
+                .classed('bar-highlight', d => d.block_id === blockId);
         }
 
         function clearHighlights() {
@@ -1028,12 +1124,12 @@
             if (blockData && !blockData.is_other) {
                 // Highlight selected bar
                 d3.selectAll('.bar')
-                    .classed('bar-selected', d => d.start_pc === blockData.start_pc);
+                    .classed('bar-selected', d => d.block_id === blockData.block_id);
 
-                // Update URL with block parameter
-                newUrl.searchParams.set('block', '0x' + blockData.start_pc.toString(16));
+                // Update URL with block parameter (use block_id which is the sequence of PCs)
+                newUrl.searchParams.set('block', blockData.block_id);
 
-                // Update the PC search input field
+                // Update the PC search input field with first PC
                 pcSearch.value = '0x' + blockData.start_pc.toString(16);
             } else {
                 // Clear block parameter if deselecting or selecting "Other"
@@ -1051,32 +1147,14 @@
         function showAllCode() {
             const codePanel = document.getElementById('codePanel');
 
-            // Get all blocks sorted by start_pc
+            // Get all blocks sorted by first start_pc
             const allBlocks = processData().sort((a, b) => a.start_pc - b.start_pc);
 
             let codeHtml = '';
             allBlocks.forEach((block, index) => {
                 if (block.is_other) return; // Skip "Other" grouped blocks
 
-                // Check for gap between previous block and current block
-                if (index > 0) {
-                    const prevBlock = allBlocks[index - 1];
-                    if (!prevBlock.is_other) {
-                        const prevBlockEnd = prevBlock.start_pc + (prevBlock.instructions * 4);
-                        const gap = block.start_pc - prevBlockEnd;
-                        const missingInstructions = gap / 4;
-
-                        if (missingInstructions > 0) {
-                            codeHtml += `
-                                <div style="padding: 10px; margin: 10px 0; background-color: #f0f0f0; border-left: 3px solid #999; font-style: italic; color: #666;">
-                                    ... ${missingInstructions} instruction${missingInstructions !== 1 ? 's' : ''} not shown (0x${prevBlockEnd.toString(16)} - 0x${(block.start_pc - 4).toString(16)}) ...
-                                </div>
-                            `;
-                        }
-                    }
-                }
-
-                // Check if this block's start_pc has labels
+                // Check if this block's first start_pc has labels
                 const pcKey = block.start_pc.toString();
                 let labelData = '';
                 if (currentLabels[pcKey] && currentLabels[pcKey].length > 0) {
@@ -1087,21 +1165,30 @@
                     // Store labels as JSON array to preserve them correctly
                     labelData = JSON.stringify(labels);
                     codeHtml += `
-                        <div class="label-line" data-pc="${block.start_pc}" data-labels='${labelData}'>
+                        <div class="label-line" data-pc="${block.start_pc}" data-block-id="${block.block_id}" data-labels='${labelData}'>
                             ${labelsHtml}
                         </div>
                     `;
                 }
 
-                const blockId = `block-${block.start_pc}`;
-                const headerText = `PC: 0x${block.start_pc.toString(16)} | Cells: ${formatCellCount(block.software_version_cells)} | Effectiveness: ${block.effectiveness.toFixed(2)} | Instructions: ${block.instructions}`;
+                const blockElementId = `block-${block.block_id}`;
+                const pcsDisplay = block.blocks.map(b => '0x' + b.start_pc.toString(16)).join(' → ');
+                const headerText = `PCs: ${pcsDisplay} | Cells: ${formatCellCount(block.software_version_cells)} | Effectiveness: ${block.effectiveness.toFixed(2)} | Instructions: ${block.instructions}`;
 
-                const linesHtml = block.statements.map((stmt, idx) =>
-                    `<div class="code-line" data-pc="${block.start_pc}" data-line="${idx}">${escapeHtml(stmt)}</div>`
-                ).join('');
+                // Build the code lines showing each sub-block
+                let linesHtml = '';
+                block.blocks.forEach((subBlock, subIdx) => {
+                    // Add sub-block header if there are multiple sub-blocks
+                    if (block.blocks.length > 1) {
+                        linesHtml += `<div style="color: #666; font-size: 11px; margin-top: ${subIdx > 0 ? '10px' : '5px'}; margin-bottom: 2px; border-top: ${subIdx > 0 ? '1px dashed #ddd' : 'none'}; padding-top: ${subIdx > 0 ? '5px' : '0'};">Sub-block ${subIdx + 1}: PC 0x${subBlock.start_pc.toString(16)}</div>`;
+                    }
+                    subBlock.statements.forEach((stmt, idx) => {
+                        linesHtml += `<div class="code-line" data-block-id="${block.block_id}" data-sub-block="${subIdx}" data-line="${idx}">${escapeHtml(stmt)}</div>`;
+                    });
+                });
 
                 codeHtml += `
-                    <div class="code-block" id="${blockId}" data-pc="${block.start_pc}" data-labels='${labelData}'>
+                    <div class="code-block" id="${blockElementId}" data-block-id="${block.block_id}" data-labels='${labelData}'>
                         <div class="code-block-header">${headerText}</div>
                         ${linesHtml}
                     </div>
@@ -1113,8 +1200,8 @@
             // Add click handlers to code lines
             document.querySelectorAll('.code-line').forEach(line => {
                 line.addEventListener('click', function() {
-                    const pc = parseInt(this.getAttribute('data-pc'));
-                    const blockData = allBlocks.find(b => b.start_pc === pc);
+                    const blockId = this.getAttribute('data-block-id');
+                    const blockData = allBlocks.find(b => b.block_id === blockId);
                     if (blockData) {
                         selectBlock(blockData);
                     }
@@ -1136,12 +1223,11 @@
 
         function handleStickyLabelClick() {
             const stickyHeader = document.getElementById('stickyLabelHeader');
-            const pc = stickyHeader.getAttribute('data-pc');
+            const blockId = stickyHeader.getAttribute('data-block-id');
 
-            if (pc) {
-                const pcValue = parseInt(pc);
+            if (blockId) {
                 const data = processData();
-                const block = data.find(d => d.start_pc === pcValue);
+                const block = data.find(d => d.block_id === blockId);
 
                 if (block) {
                     selectBlock(block);
@@ -1161,8 +1247,8 @@
 
             // Get all blocks and labels
             const elements = codePanel.querySelectorAll('.label-line, .code-block');
-            let currentLabels = null;
-            let currentPc = null;
+            let currentLabelsList = null;
+            let currentBlockId = null;
 
             for (let i = 0; i < elements.length; i++) {
                 const element = elements[i];
@@ -1177,8 +1263,8 @@
                 const labelsAttr = element.getAttribute('data-labels');
                 if (labelsAttr && labelsAttr !== '""' && labelsAttr !== '') {
                     try {
-                        currentLabels = JSON.parse(labelsAttr);
-                        currentPc = element.getAttribute('data-pc');
+                        currentLabelsList = JSON.parse(labelsAttr);
+                        currentBlockId = element.getAttribute('data-block-id');
                     } catch (e) {
                         // Ignore parse errors
                     }
@@ -1186,16 +1272,16 @@
             }
 
             // Update sticky header
-            if (currentLabels && currentLabels.length > 0 && currentPc) {
-                const labelHtml = currentLabels.map(label =>
+            if (currentLabelsList && currentLabelsList.length > 0 && currentBlockId) {
+                const labelHtml = currentLabelsList.map(label =>
                     `<div class="label-name">${escapeHtml(label)}</div>`
                 ).join('');
                 stickyHeader.innerHTML = labelHtml;
-                stickyHeader.setAttribute('data-pc', currentPc);
+                stickyHeader.setAttribute('data-block-id', currentBlockId);
                 stickyHeader.classList.add('active');
             } else {
                 stickyHeader.classList.remove('active');
-                stickyHeader.removeAttribute('data-pc');
+                stickyHeader.removeAttribute('data-block-id');
             }
         }
 
@@ -1226,17 +1312,19 @@
                 return;
             }
 
+            const pcsDisplay = blockData.blocks.map(b => '0x' + b.start_pc.toString(16)).join(' → ');
             codeInfo.innerHTML = `
-                <strong>Block at PC: 0x${blockData.start_pc.toString(16)}</strong><br/>
+                <strong>Block PCs: ${pcsDisplay}</strong><br/>
                 <span>Cells (software version): ${formatCellCount(blockData.software_version_cells)}</span> •
                 <span>Execution frequency: ${formatCellCount(blockData.execution_frequency)}</span> •
-                <span>Instructions: ${blockData.instructions}</span><br/>
+                <span>Instructions: ${blockData.instructions}</span> •
+                <span>Sub-blocks: ${blockData.blocks.length}</span><br/>
                 <span>Effectiveness: ${blockData.effectiveness.toFixed(2)}</span><br/>
                 <span>APC size: ${blockData.stats_after.main_columns} columns, ${blockData.stats_after.bus_interactions} bus interactions, ${blockData.stats_after.constraints} constraints</span>
             `;
 
             // Highlight the selected block
-            const blockElement = document.getElementById(`block-${blockData.start_pc}`);
+            const blockElement = document.getElementById(`block-${blockData.block_id}`);
             if (blockElement) {
                 blockElement.classList.add('selected');
 
@@ -1417,11 +1505,13 @@
                                   APC bus interactions (total): ${d.stats_after.bus_interactions || 'N/A'}<br/>
                                   APC constraints (total): ${d.stats_after.constraints || 'N/A'}`;
                     } else {
-                        content = `<strong>PC: 0x${d.start_pc.toString(16)}</strong><br/>
+                        const pcsDisplay = d.blocks.map(b => '0x' + b.start_pc.toString(16)).join(' → ');
+                        content = `<strong>PCs: ${pcsDisplay}</strong><br/>
                                   Cells (software version): ${formatCellCount(d.software_version_cells)}<br/>
                                   Execution frequency: ${formatCellCount(d.execution_frequency)}<br/>
                                   Effectiveness: ${d.effectiveness.toFixed(2)}<br/>
                                   Instructions: ${d.instructions}<br/>
+                                  Sub-blocks: ${d.blocks.length}<br/>
                                   APC columns: ${d.stats_after.main_columns}<br/>
                                   APC bus interactions: ${d.stats_after.bus_interactions}<br/>
                                   APC constraints: ${d.stats_after.constraints}`;
@@ -1433,7 +1523,7 @@
 
                     // Highlight elements (but don't change code on hover if something is selected)
                     if (!d.is_other) {
-                        highlightElements(d.start_pc, true);
+                        highlightElements(d.block_id, true);
                     }
                 })
                 .on('mouseout', function (d) {
